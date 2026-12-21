@@ -1,8 +1,15 @@
 import json
+import os
 import sys
 import time
 import tracemalloc
 from collections import defaultdict
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_pdf import PdfPages
+from matplotlib.patches import Rectangle
 
 DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu"]
 SLOTS = 9
@@ -96,9 +103,10 @@ def apply_move(state, i, move):
     return state[:i] + (move,) + state[i + 1:]
 
 
-def next_choice(problem, state, occ, remaining):
+def next_choice(problem, state, occ, remaining, stats):
     best_i, best_moves = None, None
     for i in remaining:
+        stats["move_checks"] += 1
         moves = legal_moves(problem, state, occ, i)
         if not moves:
             return None, None
@@ -109,28 +117,44 @@ def next_choice(problem, state, occ, remaining):
     return best_i, best_moves
 
 
-def solve(problem):
-    stats = {"nodes": 0, "tries": 0, "backtracks": 0}
+def solve(problem, order="static"):
+    stats = {"nodes": 0, "tries": 0, "backtracks": 0, "depth": 0,
+             "move_checks": 0, "mrv_time": 0.0}
+    fixed = sorted(range(len(problem["sessions"])),
+                   key=lambda i: (-problem["sessions"][i]["length"], i))
 
-    def dfs(state, remaining):
+    def next_fixed(state, occ, remaining):
+        for i in fixed:
+            if i in remaining:
+                stats["move_checks"] += 1
+                return i, legal_moves(problem, state, occ, i)
+        return None, None
+
+    def dfs(state, remaining, depth):
         if not remaining:
             return state
         stats["nodes"] += 1
+        stats["depth"] = max(stats["depth"], depth)
         occ = occupancy(problem, state)
-        i, moves = next_choice(problem, state, occ, remaining)
+        if order == "static":
+            i, moves = next_fixed(state, occ, remaining)
+        else:
+            t0 = time.perf_counter()
+            i, moves = next_choice(problem, state, occ, remaining, stats)
+            stats["mrv_time"] += time.perf_counter() - t0
         if moves is None:
             stats["backtracks"] += 1
             return None
         rest = remaining - {i}
         for move in moves:
             stats["tries"] += 1
-            result = dfs(apply_move(state, i, move), rest)
+            result = dfs(apply_move(state, i, move), rest, depth + 1)
             if result is not None:
                 return result
             stats["backtracks"] += 1
         return None
 
-    state = dfs(initial_state(problem), set(range(len(problem["sessions"]))))
+    state = dfs(initial_state(problem), set(range(len(problem["sessions"]))), 0)
     return state, stats
 
 
@@ -164,6 +188,60 @@ def check(problem, state):
     return errors
 
 
+def precheck(problem):
+    reasons = []
+    staff_need = defaultdict(int)
+    group_need = defaultdict(int)
+    for s in problem["sessions"]:
+        staff_need[s["instructor"]] += s["length"]
+        for r in student_resources(problem, s):
+            group_need[r] += s["length"]
+    for name, hours in staff_need.items():
+        capacity = len(problem["staff"][name]["available"])
+        if hours > capacity:
+            reasons.append(f"{name}: needs {hours} h, present only {capacity} h")
+    for kind in ("hall", "lab"):
+        need = sum(s["length"] for s in problem["sessions"]
+                   if s["room_type"] == kind)
+        capacity = sum(len(r["available"]) for r in problem["rooms"].values()
+                       if r["type"] == kind)
+        if need > capacity:
+            reasons.append(f"{kind}s: need {need} h, capacity is {capacity} h")
+    for r, hours in group_need.items():
+        week = len(DAYS) * SLOTS
+        if hours > week:
+            reasons.append(f"{r[1]} group {r[2]}: needs {hours} h, week has {week} h")
+    return reasons
+
+
+def self_test(problem, state):
+    failures = []
+    for i, s in enumerate(problem["sessions"]):
+        if s["kind"] != "lecture":
+            continue
+        labs = [r for r in problem["rooms"]
+                if problem["rooms"][r]["type"] == "lab"]
+        if not labs:
+            continue
+        broken = list(state)
+        broken[i] = (state[i][0], state[i][1], labs[0])
+        if not check(problem, tuple(broken)):
+            failures.append(f"wrong room for {s['course']} not detected")
+        break
+    for i, s in enumerate(problem["sessions"]):
+        for j, t in enumerate(problem["sessions"]):
+            if i == j or t["cohort"] != s["cohort"]:
+                continue
+            if state[i][:2] == state[j][:2]:
+                continue
+            broken = list(state)
+            broken[j] = state[i]
+            if not check(problem, tuple(broken)):
+                failures.append(f"overlap of {s['course']} and {t['course']} not detected")
+            return failures
+    return failures
+
+
 def show(problem, state):
     for cohort, groups in problem["cohorts"].items():
         print(f"\n== {cohort}  ({groups} groups) ==")
@@ -187,13 +265,21 @@ def show(problem, state):
                 print(row)
 
 
-def run(problem, title):
+def run(problem, title, case_label, pdf, order="static"):
     print("\n" + "=" * 70)
     print(title)
     print("=" * 70)
+    reasons = precheck(problem)
+    if reasons:
+        print("PRECHECK: infeasible, search skipped")
+        for reason in reasons:
+            print("  -", reason)
+        return {"case": case_label, "time": 0.0, "memory_kb": 0.0, "nodes": 0}
+    print(f"precheck: OK ({order} order)")
+
     tracemalloc.start()
     t0 = time.perf_counter()
-    state, stats = solve(problem)
+    state, stats = solve(problem, order)
     elapsed = time.perf_counter() - t0
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
@@ -201,17 +287,95 @@ def run(problem, title):
     print(f"sessions: {len(problem['sessions'])}   "
           f"time: {elapsed:.3f}s   peak memory: {peak / 1024:.0f} KB")
     print(f"search nodes: {stats['nodes']}   placements tried: {stats['tries']}   "
-          f"backtracks: {stats['backtracks']}")
+          f"backtracks: {stats['backtracks']}   max depth: {stats['depth']}")
+    print(f"move evaluations: {stats['move_checks']}   "
+          f"ordering time: {stats['mrv_time']:.3f}s")
+
+    result = {"case": case_label, "time": elapsed, "memory_kb": peak / 1024,
+              "nodes": stats["nodes"]}
 
     if state is None:
         print("RESULT: no valid timetable exists (search space exhausted)")
-        return
+        return result
     errors = check(problem, state)
     print("RESULT: valid timetable found" if not errors
           else f"RESULT: INVALID ({len(errors)} violations)")
     for e in errors[:10]:
         print("  -", e)
+    failures = self_test(problem, state)
+    print("self-test: PASS" if not failures else "self-test: FAIL")
+    for f in failures:
+        print("  -", f)
     show(problem, state)
+    plot_timetables(problem, state, title, pdf)
+    return result
+
+
+def plot_timetables(problem, state, title, pdf):
+    courses = sorted({s["course"] for s in problem["sessions"]})
+    palette = plt.get_cmap("tab20").colors
+    color = {c: palette[i % len(palette)] for i, c in enumerate(courses)}
+    for cohort in problem["cohorts"]:
+        fig, ax = plt.subplots(figsize=(11, 8))
+        ax.set_xlim(0, len(DAYS))
+        ax.set_ylim(SLOTS, 0)
+        ax.set_xticks([d + 0.5 for d in range(len(DAYS))], DAYS)
+        ax.set_yticks([h + 0.5 for h in range(SLOTS)],
+                      [f"{8 + h}:30" for h in range(SLOTS)])
+        ax.grid(True, color="lightgray")
+        ax.set_title(f"{title} - {cohort}")
+        sessions = [(i, s) for i, s in enumerate(problem["sessions"])
+                    if s["cohort"] == cohort and state[i] is not None]
+        for d in range(len(DAYS)):
+            day = sorted((state[i][1], s["length"], i)
+                         for i, s in sessions if state[i][0] == d)
+            lane_end = []
+            placed = []
+            for h, length, i in day:
+                for li, end in enumerate(lane_end):
+                    if end <= h:
+                        lane_end[li] = h + length
+                        placed.append((h, length, i, li))
+                        break
+                else:
+                    lane_end.append(h + length)
+                    placed.append((h, length, i, len(lane_end) - 1))
+            for h, length, i, li in placed:
+                s = problem["sessions"][i]
+                room = state[i][2]
+                active = max(
+                    sum(1 for hh, ll, _, _ in placed if hh <= t < hh + ll)
+                    for t in range(h, h + length))
+                x = d + li / active
+                w = 1.0 / active
+                ax.add_patch(Rectangle((x, h), w, length,
+                                       facecolor=color[s["course"]],
+                                       edgecolor="black", linewidth=1.2))
+                tag = "lec" if s["kind"] == "lecture" else f"g{s['group']}"
+                ax.text(x + w / 2, h + length / 2,
+                        f"{s['course']}\n{tag} {room}\n{s['instructor']}",
+                        ha="center", va="center", fontsize=6.5)
+        fig.tight_layout()
+        pdf.savefig(fig)
+        plt.close(fig)
+
+
+def plot_results(results, path="outputs/task1_performance.png"):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    labels = [f"Case {r['case']}" for r in results]
+    fig, axes = plt.subplots(1, 3, figsize=(13, 4))
+    panels = [("time", "Execution time (s)"),
+              ("memory_kb", "Peak memory (KB)"),
+              ("nodes", "Search nodes")]
+    for ax, (key, title) in zip(axes, panels):
+        ax.bar(labels, [r[key] for r in results])
+        ax.set_title(title)
+        ax.grid(axis="y", alpha=0.3)
+    fig.suptitle("Task 1 - DFS performance by test case")
+    fig.tight_layout()
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+    print(f"\nSaved plot to {path}")
 
 
 def case1():
@@ -386,14 +550,27 @@ def load_json(path):
 
 def main():
     args = sys.argv[1:]
-    if args and args[0].endswith(".json"):
-        run(load_json(args[0]), f"Custom problem: {args[0]}")
-    elif args:
-        title, builder = CASES[int(args[0]) - 1]
-        run(builder(), title)
-    else:
-        for title, builder in CASES:
-            run(builder(), title)
+    order = "static"
+    if "--order" in args:
+        k = args.index("--order")
+        order = args[k + 1]
+        del args[k:k + 2]
+    results = []
+    os.makedirs("outputs", exist_ok=True)
+    pdf_path = "outputs/task1_timetables.pdf"
+    with PdfPages(pdf_path) as pdf:
+        if args and args[0].endswith(".json"):
+            results.append(run(load_json(args[0]),
+                               f"Custom problem: {args[0]}", 0, pdf, order))
+        elif args:
+            index = int(args[0]) - 1
+            title, builder = CASES[index]
+            results.append(run(builder(), title, index + 1, pdf, order))
+        else:
+            for index, (title, builder) in enumerate(CASES, start=1):
+                results.append(run(builder(), title, index, pdf, order))
+    print(f"\nSaved timetables to {pdf_path}")
+    plot_results(results)
 
 
 if __name__ == "__main__":
